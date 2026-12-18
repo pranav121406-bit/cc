@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, NavLink, Navigate, Route, Routes } from 'react-router-dom';
 import { rpc, supabase } from '../lib/supabase';
 import { useAuth } from '../lib/auth.jsx';
 import { formatIST } from '../lib/date';
+import { uploadDareProof } from '../lib/imageUpload';
 import { useQuery } from '../hooks/useQuery';
+import { PhotoProofInput, ProofPhotoViewer } from '../components/ProofPhoto.jsx';
 import { Err } from '../components/UI.jsx';
 
 const STATUS_MESSAGES = {
@@ -358,28 +360,63 @@ function Received() {
   );
   const [tab, setTab] = useState('New');
   const [notes, setNotes] = useState({});
+  const [photos, setPhotos] = useState({});
+  const [uploadProgress, setUploadProgress] = useState({});
   const [actionError, setActionError] = useState('');
   const [busyId, setBusyId] = useState(null);
+  const abortRef = useRef(null);
 
   const handleAction = async (id, action) => {
     if (busyId) return;
     setActionError('');
     const text = (notes[id] || '').trim();
-    if (action === 'submit' && text.length < 3) {
-      setActionError('Please describe how you completed the dare (at least 3 characters).');
+    const preparedPhoto = photos[id] || null;
+    const dare = dares?.find((d) => d.id === id);
+    const hasExistingPhoto = Boolean(dare?.proof_path);
+
+    if (action === 'submit' && !preparedPhoto && !hasExistingPhoto && text.length < 3) {
+      setActionError('Please describe how you completed the dare (at least 3 characters) or attach a photo.');
       return;
     }
 
     setBusyId(id);
     try {
+      if (action === 'submit' && preparedPhoto) {
+        const controller = new AbortController();
+        abortRef.current = controller;
+        setUploadProgress((prev) => ({ ...prev, [id]: 0 }));
+        await uploadDareProof({
+          dareId: id,
+          blob: preparedPhoto.blob,
+          fileName: preparedPhoto.fileName,
+          signal: controller.signal,
+          onProgress: (pct) => setUploadProgress((prev) => ({ ...prev, [id]: pct })),
+        });
+        setPhotos((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+
       const result = await rpc('respond_dare', { p_id: id, p_action: action, p_text: text });
       if (result === 'expired') {
         setActionError('This dare has expired.');
       }
       refetch();
     } catch (err) {
-      setActionError(err.message);
+      if (err?.name === 'AbortError') {
+        setActionError('Photo upload cancelled.');
+      } else {
+        setActionError(err.message);
+      }
     } finally {
+      abortRef.current = null;
+      setUploadProgress((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setBusyId(null);
     }
   };
@@ -424,6 +461,7 @@ function Received() {
           {x.response && x.status !== 'delivered' && (
             <p className="text-xs opacity-80">Your response: {x.response}</p>
           )}
+          {x.proof_path && <ProofPhotoViewer storagePath={x.proof_path} label="View Submitted Photo" />}
 
           {['delivered', 'accepted', 'changes_requested'].includes(x.status) && (
             <textarea
@@ -432,10 +470,20 @@ function Received() {
               placeholder={
                 x.status === 'delivered'
                   ? 'Decline reason (optional)'
-                  : 'Describe how you completed it (proof)'
+                  : 'Describe how you completed it (or add a caption for your photo)'
               }
               value={notes[x.id] || ''}
               onChange={(e) => setNotes((prev) => ({ ...prev, [x.id]: e.target.value }))}
+            />
+          )}
+
+          {['accepted', 'changes_requested'].includes(x.status) && (
+            <PhotoProofInput
+              prepared={photos[x.id] || null}
+              onSelectPrepared={(p) => setPhotos((prev) => ({ ...prev, [x.id]: p }))}
+              disabled={busyId === x.id}
+              progress={uploadProgress[x.id] ?? null}
+              onCancelUpload={() => abortRef.current?.abort()}
             />
           )}
 

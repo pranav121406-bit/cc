@@ -119,8 +119,9 @@ async function main() {
   await pool.query(`INSERT INTO assignments (giver_id, receiver_id) VALUES ($1, $2), ($2, $1)`, [legacyByEmail['legacy_a@cc.test'], legacyByEmail['legacy_b@cc.test']]);
   await pool.query(`INSERT INTO announcements (title, body) VALUES ('Legacy Announcement', 'Welcome!')`);
 
-  // Apply 003 migration on top of populated database
+  // Apply 003 and 004 migrations on top of populated database
   await pool.query(fs.readFileSync(path.join(root, 'supabase/migrations/003_security_and_hardening.sql'), 'utf8'));
+  await pool.query(fs.readFileSync(path.join(root, 'supabase/migrations/004_photo_storage.sql'), 'utf8'));
 
   // Verify legacy data survived 003 upgrade intact
   const { rows: [legacyCounts] } = await pool.query(`
@@ -290,6 +291,160 @@ async function main() {
   await asRole('authenticated', byEmail['admin@cc.test'], (c) => c.query(`SELECT public.set_reveal(true)`));
   const giverName = await asRole('authenticated', byEmail['p1@cc.test'], (c) => c.query(`SELECT public.my_giver() AS g`));
   assert.ok(giverName.rows[0].g.length > 0);
+
+  console.log('7b. Testing photo proof authorization, quotas, isolation, and cleanup...');
+  const photoDareId = dareOk[1].value.rows[0].send_dare;
+  await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
+    c.query(`SELECT public.moderate_dare($1, 'delivered', 'ok')`, [photoDareId])
+  );
+  const { rows: [photoDareRow] } = await pool.query(`SELECT receiver_id FROM dares WHERE id=$1`, [photoDareId]);
+  const photoReceiver = photoDareRow.receiver_id;
+  await asRole('authenticated', photoReceiver, (c) =>
+    c.query(`SELECT public.respond_dare($1, 'accept', '')`, [photoDareId])
+  );
+
+  const validObjUuid = '11111111-1111-4111-8111-111111111111';
+  const validPath = `${photoReceiver}/${photoDareId}/${validObjUuid}.webp`;
+
+  // Suspended user cannot register photo proof
+  await expectFail(
+    asRole('authenticated', byEmail['p4@cc.test'], (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'abc')`, [
+        photoDareId,
+        `${byEmail['p4@cc.test']}/${photoDareId}/${validObjUuid}.webp`,
+      ])
+    ),
+    /Not approved/
+  );
+
+  // Giver cannot upload proof for receiver's dare (cross-user isolation)
+  await expectFail(
+    asRole('authenticated', testGiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'abc')`, [
+        photoDareId,
+        `${testGiver}/${photoDareId}/${validObjUuid}.webp`,
+      ])
+    ),
+    /Dare not found/
+  );
+
+  // Invalid MIME type, oversized image, and path traversal are rejected
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/svg+xml', 1000, 100, 100, 'abc')`, [
+        photoDareId,
+        validPath,
+      ])
+    ),
+    /Unsupported image type/
+  );
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/jpeg', 900000, 800, 600, 'abc')`, [
+        photoDareId,
+        validPath,
+      ])
+    ),
+    /exceeds maximum allowed size/
+  );
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'abc')`, [
+        photoDareId,
+        `../other/${photoDareId}/${validObjUuid}.webp`,
+      ])
+    ),
+    /Invalid storage path/
+  );
+
+  // Approved receiver can register valid photo proof and submit without text
+  await asRole('authenticated', photoReceiver, (c) =>
+    c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 180000, 1024, 768, 'deadbeef')`, [
+      photoDareId,
+      validPath,
+    ])
+  );
+  const submitPhotoRes = await asRole('authenticated', photoReceiver, (c) =>
+    c.query(`SELECT public.respond_dare($1, 'submit', '') AS res`, [photoDareId])
+  );
+  assert.equal(submitPhotoRes.rows[0].res, 'submitted');
+
+  const modWithPhoto = await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
+    c.query(`SELECT proof_path, proof_mime, proof_size_bytes FROM public.moderation_dares('submitted', 10, 0) WHERE id=$1`, [photoDareId])
+  );
+  assert.equal(modWithPhoto.rows[0].proof_path, validPath);
+  assert.equal(modWithPhoto.rows[0].proof_mime, 'image/webp');
+  assert.equal(modWithPhoto.rows[0].proof_size_bytes, 180000);
+
+  // Cross-user direct select on dare_proofs is blocked
+  const otherProofRows = await asRole('authenticated', testGiver, (c) =>
+    c.query(`SELECT id FROM public.dare_proofs WHERE dare_id=$1`, [photoDareId])
+  );
+  assert.equal(otherProofRows.rows.length, 0);
+
+  // Moderator requests changes, receiver uploads replacement photo (old one marked replaced)
+  await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
+    c.query(`SELECT public.moderate_dare($1, 'changes_requested', 'retake')`, [photoDareId])
+  );
+  const replacementPath = `${photoReceiver}/${photoDareId}/22222222-2222-4222-8222-222222222222.webp`;
+  await asRole('authenticated', photoReceiver, (c) =>
+    c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 150000, 800, 600, 'cafebabe')`, [
+      photoDareId,
+      replacementPath,
+    ])
+  );
+
+  // Storage summary & cleanup RPCs restricted to admin
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) => c.query(`SELECT * FROM public.storage_usage_summary()`)),
+    /forbidden/
+  );
+  const summary = await asRole('authenticated', byEmail['admin@cc.test'], (c) =>
+    c.query(`SELECT * FROM public.storage_usage_summary()`)
+  );
+  assert.equal(Number(summary.rows[0].active_photos), 1);
+  assert.equal(Number(summary.rows[0].replaced_photos), 1);
+
+  const cleanupList = await asRole('authenticated', byEmail['admin@cc.test'], (c) =>
+    c.query(`SELECT id FROM public.list_cleanup_proofs(0)`)
+  );
+  assert.equal(cleanupList.rows.length, 1);
+  const deletedCnt = await asRole('authenticated', byEmail['admin@cc.test'], (c) =>
+    c.query(`SELECT public.mark_proofs_deleted($1::uuid[]) AS cnt`, [[cleanupList.rows[0].id]])
+  );
+  assert.equal(deletedCnt.rows[0].cnt, 1);
+
+  // Per-participant quota enforcement (set max_photos_per_participant = 1 temporarily, verify 2nd dare rejects)
+  await pool.query(`UPDATE public.settings SET max_photos_per_participant = 1 WHERE id = 1`);
+  const quotaDareId = dareOk[2].value.rows[0].send_dare;
+  await asRole('authenticated', byEmail['mod@cc.test'], (c) =>
+    c.query(`SELECT public.moderate_dare($1, 'delivered', 'ok')`, [quotaDareId])
+  );
+  await asRole('authenticated', photoReceiver, (c) =>
+    c.query(`SELECT public.respond_dare($1, 'accept', '')`, [quotaDareId])
+  );
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'quota')`, [
+        quotaDareId,
+        `${photoReceiver}/${quotaDareId}/33333333-3333-4333-8333-333333333333.webp`,
+      ])
+    ),
+    /Photo upload quota reached/
+  );
+  await pool.query(`UPDATE public.settings SET max_photos_per_participant = 5 WHERE id = 1`);
+
+  // Expired dare rejects register_dare_proof
+  await pool.query(`UPDATE public.dares SET deadline = now() - interval '1 hour' WHERE id = $1`, [quotaDareId]);
+  await expectFail(
+    asRole('authenticated', photoReceiver, (c) =>
+      c.query(`SELECT public.register_dare_proof($1, $2, 'image/webp', 120000, 800, 600, 'exp')`, [
+        quotaDareId,
+        `${photoReceiver}/${quotaDareId}/44444444-4444-4444-8444-444444444444.webp`,
+      ])
+    ),
+    /deadline has elapsed/
+  );
 
   console.log('8. Running 700-participant scale & concurrency benchmark...');
   await pool.query(`TRUNCATE dares, assignments, notifications RESTART IDENTITY CASCADE`);

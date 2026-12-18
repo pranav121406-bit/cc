@@ -5,6 +5,7 @@ import { useAuth } from '../lib/auth.jsx';
 import { fromISTInputValue, toISTInputValue } from '../lib/date';
 import { useQuery } from '../hooks/useQuery';
 import { ConfirmModal, Err } from '../components/UI.jsx';
+import { ProofPhotoViewer } from '../components/ProofPhoto.jsx';
 
 async function fetchCount(query) {
   const { count, error } = await query;
@@ -13,8 +14,12 @@ async function fetchCount(query) {
 }
 
 function Overview() {
-  const { data: counts, error, loading } = useQuery(async () => {
-    const [total, pending, dares, pendingDares, done] = await Promise.all([
+  const [cleanupMsg, setCleanupMsg] = useState('');
+  const [cleanupErr, setCleanupErr] = useState('');
+  const [cleaning, setCleaning] = useState(false);
+
+  const { data: counts, error, loading, refetch } = useQuery(async () => {
+    const [total, pending, dares, pendingDares, done, storageRows] = await Promise.all([
       fetchCount(
         supabase.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'participant')
       ),
@@ -28,30 +33,79 @@ function Overview() {
       fetchCount(
         supabase.from('dares').select('id', { count: 'exact', head: true }).eq('status', 'completed')
       ),
+      rpc('storage_usage_summary').catch(() => null),
     ]);
-    return { total, pending, dares, pendingDares, done };
+    return { total, pending, dares, pendingDares, done, storage: storageRows?.[0] || null };
   }, []);
+
+  const handleCleanupReplaced = async () => {
+    if (cleaning) return;
+    setCleanupErr('');
+    setCleanupMsg('');
+    setCleaning(true);
+    try {
+      const stale = await rpc('list_cleanup_proofs', { p_older_than_hours: 24 });
+      if (!stale?.length) {
+        setCleanupMsg('No replaced photos older than 24 hours to clean up.');
+        return;
+      }
+      const paths = stale.map((r) => r.storage_path);
+      const { error: rmErr } = await supabase.storage.from('dare-proofs').remove(paths);
+      if (rmErr) throw rmErr;
+      const marked = await rpc('mark_proofs_deleted', { p_ids: stale.map((r) => r.id) });
+      setCleanupMsg(`Cleaned up ${marked} replaced photo(s) from storage.`);
+      refetch();
+    } catch (err) {
+      setCleanupErr(err.message || 'Cleanup failed.');
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const usedMb = counts?.storage ? (counts.storage.total_bytes / (1024 * 1024)).toFixed(2) : null;
 
   return (
     <div className="space-y-3">
       <h1 className="font-display text-3xl text-gold">Admin Overview</h1>
-      <Err e={error} />
+      <Err e={error || cleanupErr} />
+      {cleanupMsg && <p className="text-sm text-gold">{cleanupMsg}</p>}
       {loading && !counts && <p className="text-sm opacity-75">Loading metrics…</p>}
       {counts && (
-        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-          {[
-            ['Participants', counts.total],
-            ['Pending registrations', counts.pending],
-            ['Total dares', counts.dares],
-            ['Pending dare approvals', counts.pendingDares],
-            ['Completed dares', counts.done],
-          ].map(([label, val]) => (
-            <div key={label} className="card">
-              <div className="text-xs opacity-80">{label}</div>
-              <div className="text-3xl text-gold">{val}</div>
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+            {[
+              ['Participants', counts.total],
+              ['Pending registrations', counts.pending],
+              ['Total dares', counts.dares],
+              ['Pending dare approvals', counts.pendingDares],
+              ['Completed dares', counts.done],
+              ...(counts.storage
+                ? [
+                    ['Active proof photos', counts.storage.active_photos],
+                    ['Storage used (1 GB cap)', `${usedMb} MB`],
+                    ['Replaced (pending cleanup)', counts.storage.replaced_photos],
+                  ]
+                : []),
+            ].map(([label, val]) => (
+              <div key={label} className="card">
+                <div className="text-xs opacity-80">{label}</div>
+                <div className="text-3xl text-gold">{val}</div>
+              </div>
+            ))}
+          </div>
+          {counts.storage && Number(counts.storage.replaced_photos) > 0 && (
+            <div>
+              <button
+                type="button"
+                className="btn2 text-sm"
+                disabled={cleaning}
+                onClick={handleCleanupReplaced}
+              >
+                {cleaning ? 'Cleaning up…' : 'Clean up replaced photos (>24h)'}
+              </button>
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -374,6 +428,7 @@ function Dares() {
             {x.giver_name} → {x.receiver_name}
           </p>
           {x.response && <p className="bg-white/5 rounded p-2">Proof: {x.response}</p>}
+          {x.proof_path && <ProofPhotoViewer storagePath={x.proof_path} label="View Photo Proof" />}
 
           <div className="flex gap-2 flex-wrap">
             {x.status === 'pending_approval' && (

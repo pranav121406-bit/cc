@@ -207,6 +207,36 @@ export function Login() {
     setInfo('If an account exists for that email, a password reset link has been sent.');
   };
 
+  const handleResendConfirmation = async () => {
+    setError('');
+    setInfo('');
+    if (resetCooldown > 0) return;
+
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setError('Enter your email address first to resend confirmation.');
+      return;
+    }
+
+    setBusy(true);
+    const { error: resendErr } = await supabase.auth.resend({
+      type: 'signup',
+      email: trimmedEmail,
+      options: {
+        emailRedirectTo: `${window.location.origin}/login`,
+      },
+    });
+    setBusy(false);
+
+    if (resendErr) {
+      setError(resendErr.message);
+      return;
+    }
+
+    setResetCooldown(60);
+    setInfo('If your account is unverified, a confirmation email has been sent.');
+  };
+
   return (
     <Shell title="Login">
       <form onSubmit={handleLogin} className="space-y-3">
@@ -240,7 +270,7 @@ export function Login() {
           {busy ? 'Signing in…' : 'Login'}
         </button>
       </form>
-      <div className="flex justify-between text-sm mt-4">
+      <div className="flex flex-wrap justify-between gap-2 text-sm mt-4">
         <button
           type="button"
           onClick={handleResetRequest}
@@ -248,6 +278,14 @@ export function Login() {
           className="text-gold hover:underline disabled:opacity-50"
         >
           {resetCooldown > 0 ? `Wait ${resetCooldown}s` : 'Forgot password?'}
+        </button>
+        <button
+          type="button"
+          onClick={handleResendConfirmation}
+          disabled={busy || resetCooldown > 0}
+          className="text-gold hover:underline disabled:opacity-50"
+        >
+          Resend confirmation
         </button>
         <Link to="/register" className="text-gold hover:underline">
           Register
